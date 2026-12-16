@@ -1,6 +1,6 @@
 # fan-control
 
-Firmware for an ESP32-S3 Super Mini (HW-747) that drives 4-pin PWM fans. Home Assistant controls the fans over MQTT, and a USB console accepts the same commands for testing. It is written in Rust with `std` on ESP-IDF (`esp-idf-svc`).
+Firmware for an ESP32-S3 Super Mini (HW-747) that drives 4-pin PWM fans. Home Assistant controls the fans over MQTT, and a USB console accepts the same commands for testing. It is written in Rust with `std` on ESP-IDF (`esp-idf-svc`) and updates itself from GitHub releases.
 
 ## Wiring
 
@@ -12,7 +12,7 @@ Firmware for an ESP32-S3 Super Mini (HW-747) that drives 4-pin PWM fans. Home As
 
 The fans get 12 V on pin 2 (yellow) from their own supply. Connect that supply's ground to the ESP32's GND. Never connect 12 V to a GPIO.
 
-Several fans can share the PWM line. Their tach lines must not be joined: they are open collector, and joined lines give an unusable signal. Connect one fan's tach as a sample, or none (see `FAN_TACH` below).
+Several fans can share the PWM line. Their tach lines must not be joined: they are open collector, and joined lines give an unusable signal. Connect one fan's tach as a sample, or none (see `tach` below).
 
 Each fan pulls its PWM input up internally, to 3.3 V or 5 V. An unpowered or resetting ESP32 leaves the line floating, and the fans then run at full speed. A pull-down resistor from GPIO9 to GND keeps them off instead. Size it so the line stays below 0.8 V against the fans' pull-ups, for example 1 kΩ for one fan with a 10 kΩ pull-up to 5 V, or 330 Ω for five.
 
@@ -69,15 +69,22 @@ The first build downloads ESP-IDF v5.5.7 into `.embuild/` and takes several minu
 
 ## Configuration
 
-Copy `secrets.env.example` to `secrets.env` and fill it in. `build.rs` reads the file at build time, so rebuild and flash after every change. `secrets.env` is in `.gitignore`.
+The settings live in the device's NVS, not in the firmware, so every board runs the same release image and the image contains no credentials. Set them over the USB console with `config set <key> <value>` and apply them with `reboot`. `config` lists them with passwords masked.
 
 | Key | Meaning |
 |-----|---------|
-| `FAN_WIFI_SSID`, `FAN_WIFI_PASS` | 2.4 GHz Wi-Fi. Empty SSID disables Wi-Fi and MQTT. |
-| `FAN_MQTT_URL` | `mqtt://host:1883` or `mqtts://host:8883`. Use an IP, the ESP32 resolves `.local` names unreliably. |
-| `FAN_MQTT_USER`, `FAN_MQTT_PASS` | Broker login. |
-| `FAN_DEVICE_ID` | MQTT topic name, HA device name and entity ids, like a Zigbee2MQTT friendly name. Empty means `fan_<MAC>`. Changing it later creates a new device in HA. |
-| `FAN_TACH` | `false` when no tach wire is connected. The rpm sensor then disappears from HA. |
+| `wifi_ssid`, `wifi_pass` | 2.4 GHz Wi-Fi. Empty SSID disables Wi-Fi, MQTT and updates. |
+| `mqtt_url` | `mqtt://host:1883` or `mqtts://host:8883`. Use an IP, the ESP32 resolves `.local` names unreliably. |
+| `mqtt_user`, `mqtt_pass` | Broker login. |
+| `device_id` | MQTT topic name, HA device name and entity ids, like a Zigbee2MQTT friendly name. Empty means `fan_<MAC>`. Changing it later creates a new device in HA. |
+| `tach` | `false` when no tach wire is connected. The rpm sensor then disappears from HA. |
+
+`scripts/provision.sh` copies the values from a local `secrets.env` (see `secrets.env.example`, the file is in `.gitignore`) to the device and reboots it. It never prints the values:
+
+```sh
+cp secrets.env.example secrets.env   # then fill it in
+scripts/provision.sh /dev/ttyACM0 secrets.env
+```
 
 Create the MQTT user on a Mosquitto container like this (leave out `-c` if the password file already exists, it would overwrite all other users):
 
@@ -91,19 +98,45 @@ docker restart <container>
 Connect the board by USB-C. It shows up as `/dev/ttyACM0` (the chip's built-in USB-Serial-JTAG).
 
 ```sh
+cargo build --release
 cargo run --release
 ```
 
-`cargo run` calls `espflash flash --monitor`. If espflash cannot connect, hold BOOT, press and release RESET, then release BOOT.
+`cargo run` calls `espflash flash --monitor` with `partitions.csv` and the bootloader from the ESP-IDF build, which has rollback enabled. The first `cargo build --release` creates that bootloader. If espflash cannot connect, hold BOOT, press and release RESET, then release BOOT.
+
+A board that still has the old single-app layout needs its `otadata` partition erased once:
+
+```sh
+espflash flash --partition-table partitions.csv \
+  --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin \
+  --erase-parts otadata target/xtensa-esp32s3-espidf/release/fan-control
+```
+
+## Updates over the air
+
+The flash holds two app slots (`partitions.csv`). The device downloads a new release into the inactive slot while the fans keep running, then reboots into it. A new image confirms itself once it reaches MQTT. If it crashes or does not reach MQTT within 10 minutes, the bootloader returns to the previous image.
+
+Releases come from GitHub Actions (`.github/workflows/firmware.yml`). To publish one:
+
+1. Raise `version` in `Cargo.toml` and commit.
+2. Tag the commit with the same version and push the tag:
+   ```sh
+   git tag v0.3.0
+   git push origin v0.3.0
+   ```
+3. The workflow builds the firmware and attaches `fan-control.bin` (the OTA image), `bootloader.bin` and `partitions.csv` to the release. It fails if the tag does not match `Cargo.toml`.
+
+The device asks the GitHub API for the latest release at MQTT connect and every 6 hours. Home Assistant shows the result as `update.<device_id>_firmware` under Settings, Updates, and its Install button starts the download. An automation with the `update.install` action installs updates automatically. On the console, `ota` shows the state, `ota check` and `ota install` do the same as HA.
 
 ## Home Assistant
 
-The firmware announces itself through MQTT discovery under the `homeassistant` prefix. With `FAN_DEVICE_ID=fan_luca` HA shows:
+The firmware announces itself through MQTT discovery under the `homeassistant` prefix. With `device_id` set to `fan_luca` HA shows:
 
 - `fan.fan_luca`: on/off and a speed slider (open the entity, or add the "Fan speed" feature to a tile card).
-- `sensor.fan_luca_rpm`: measured speed, updated every 10 s. Missing with `FAN_TACH=false`.
+- `sensor.fan_luca_rpm`: measured speed, updated every 10 s. Missing with `tach` set to `false`.
+- `update.fan_luca_firmware`: installed and latest firmware version, with an Install button.
 
-Topics, with `<id>` from `FAN_DEVICE_ID`:
+Topics, with `<id>` from `device_id`:
 
 | Topic | Content |
 |-------|---------|
@@ -113,6 +146,8 @@ Topics, with `<id>` from `FAN_DEVICE_ID`:
 | `fancontrol/<id>/percentage` | level 1-100 |
 | `fancontrol/<id>/percentage/set` | command 0-100 |
 | `fancontrol/<id>/rpm` | rpm |
+| `fancontrol/<id>/update` | JSON with installed and latest version and progress |
+| `fancontrol/<id>/update/install` | command `install` |
 
 ## Console
 
@@ -135,6 +170,15 @@ freq <hz>      change the PWM frequency until reboot (default 25000)
 status         show level, duty and rpm (also: speed)
 rpm            show the measured fan speed
 net            show Wi-Fi and MQTT state
+config         show the settings (passwords masked)
+config set <key> [<value>]
+               store a setting, an empty value clears it
+               keys: wifi_ssid wifi_pass mqtt_url mqtt_user mqtt_pass
+               device_id tach (false without tach wire)
+reboot         restart, applies the settings
+ota            show firmware version and update state
+ota check      ask GitHub for the latest release
+ota install    install the latest release if it is newer
 help           show this text
 ```
 

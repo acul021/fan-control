@@ -1,0 +1,75 @@
+name: Firmware
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      - uses: esp-rs/xtensa-toolchain@v1.7.0
+        with:
+          default: true
+          buildtargets: esp32s3
+          ldproxy: true
+
+      - uses: cargo-bins/cargo-binstall@v1.30.0
+
+      - name: Install espflash
+        run: cargo binstall --no-confirm espflash
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .embuild
+            target
+          key: firmware-${{ hashFiles('Cargo.lock', 'sdkconfig.defaults', '.cargo/config.toml') }}
+          restore-keys: firmware-
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Create the OTA image
+        run: |
+          espflash save-image --chip esp32s3 \
+            target/xtensa-esp32s3-espidf/release/fan-control fan-control.bin
+          cp target/xtensa-esp32s3-espidf/release/bootloader.bin bootloader.bin
+          ls -l fan-control.bin bootloader.bin
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: |
+            fan-control.bin
+            bootloader.bin
+            partitions.csv
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3.0.6
+        with:
+          files: |
+            fan-control.bin
+            bootloader.bin
+            partitions.csv
+          generate_release_notes: true

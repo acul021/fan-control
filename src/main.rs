@@ -9,8 +9,10 @@
 //! the USB port labeled "USB" on the DevKit, `/dev/ttyACM0` on Linux).
 //! Type `help` in a serial terminal.
 
+mod config;
 mod fan;
 mod net;
+mod ota;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -27,14 +29,14 @@ use esp_idf_svc::hal::pcnt::PcntUnitDriver;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::hal::usb_serial::{config::Config as UsbSerialConfig, UsbSerialDriver};
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sys::{
     esp, gpio_pull_mode_t_GPIO_PULLUP_ONLY, gpio_set_pull_mode, ledc_mode_t_LEDC_LOW_SPEED_MODE,
     ledc_set_freq, ledc_timer_t_LEDC_TIMER_0, EspError,
 };
 
 use fan::Fan;
-use net::{Mqtt, NetEvent};
+use net::{Mqtt, NetCommand, NetEvent};
 
 /// GPIO number of `pins.gpio10`, needed for the raw pull-up call.
 const TACH_GPIO: i32 = 10;
@@ -61,6 +63,12 @@ fn main() -> Result<(), EspError> {
     let pins = peripherals.pins;
     let sysloop = EspSystemEventLoop::take()?;
     let nvs_partition = EspDefaultNvsPartition::take()?;
+    let boot = Instant::now();
+    ota::init();
+    let cfg_nvs = EspNvs::new(nvs_partition.clone(), "cfg", true)
+        .inspect_err(|err| log::warn!("opening the config in NVS failed: {err}"))
+        .ok();
+    config::load(cfg_nvs.as_ref());
 
     // PWM output: 25 kHz with 10 bit resolution (80 MHz / 25 kHz allows up to 11 bits).
     let timer = LedcTimerDriver::new(
@@ -100,10 +108,14 @@ fn main() -> Result<(), EspError> {
         &UsbSerialConfig::default(),
     )?;
     let mut console = Console::new(usb_serial);
-    console.println("fan-control ready, type `help` for commands");
+    console.println(&format!("fan-control {} ready, type `help` for commands", ota::VERSION));
 
     let (events_tx, events) = mpsc::channel();
     let mqtt = net::start(peripherals.modem, sysloop, nvs_partition, events_tx);
+    if mqtt.is_none() {
+        // Without network there is nothing to test a new image against.
+        ota::confirm_if_pending();
+    }
 
     let mut tacho = Tacho::default();
     let mut step: Option<Step> = None;
@@ -130,7 +142,13 @@ fn main() -> Result<(), EspError> {
                                 }
                             }
                             Some(Err(err)) => err,
-                            None => handle_command(line.trim(), &mut fan, tacho.rpm(), mqtt.as_ref()),
+                            None => handle_command(
+                                line.trim(),
+                                &mut fan,
+                                tacho.rpm(),
+                                mqtt.as_ref(),
+                                cfg_nvs.as_ref(),
+                            ),
                         };
                         console.println(&reply);
                     }
@@ -143,7 +161,8 @@ fn main() -> Result<(), EspError> {
                     }
                 }
                 b if b.is_ascii_graphic() || b == b' ' => {
-                    if line.len() < 64 {
+                    // Long enough for `config set` with a URL or password.
+                    if line.len() < 200 {
                         line.push(b as char);
                         console.print(&(b as char).to_string());
                     }
@@ -153,6 +172,7 @@ fn main() -> Result<(), EspError> {
         }
 
         fan.tick()?;
+        ota::roll_back_if_unconfirmed(boot.elapsed());
 
         while let Ok(event) = events.try_recv() {
             if let Some(mqtt) = &mqtt {
@@ -297,6 +317,8 @@ fn parse_step(line: &str) -> Option<Result<Step, String>> {
 fn handle_net_event(event: NetEvent, fan: &mut Fan, rpm: u32, mqtt: &Mqtt) {
     match event {
         NetEvent::MqttConnected => {
+            // Wi-Fi, TLS-free MQTT and the main loop work: keep this image.
+            ota::confirm_if_pending();
             mqtt.on_connected();
             publish_state(fan, rpm, mqtt);
         }
@@ -322,6 +344,11 @@ fn handle_net_event(event: NetEvent, fan: &mut Fan, rpm: u32, mqtt: &Mqtt) {
                         Ok(())
                     }
                 }
+            } else if topic == topics.update_command {
+                if payload == "install" {
+                    mqtt.send(NetCommand::InstallUpdate);
+                }
+                return;
             } else if topic == "homeassistant/status" && payload == "online" {
                 // Home Assistant restarted and forgot the discovery config.
                 mqtt.announce();
@@ -348,10 +375,23 @@ fn publish_state(fan: &Fan, rpm: u32, mqtt: &Mqtt) {
     mqtt.publish_rpm(rpm);
 }
 
-fn handle_command(line: &str, fan: &mut Fan, rpm: u32, mqtt: Option<&Mqtt>) -> String {
+fn handle_command(
+    line: &str,
+    fan: &mut Fan,
+    rpm: u32,
+    mqtt: Option<&Mqtt>,
+    cfg_nvs: Option<&EspNvs<NvsDefault>>,
+) -> String {
     let mut parts = line.split_whitespace();
     let command = parts.next().unwrap_or("").to_ascii_lowercase();
     let argument = parts.next();
+
+    if command == "config" {
+        return config_command(line, cfg_nvs);
+    }
+    if command == "ota" {
+        return ota_command(argument, mqtt);
+    }
 
     let parse_percent = |value: &str| match value.trim_end_matches('%').parse::<u8>() {
         Ok(percent) if percent <= 100 => Ok(percent),
@@ -389,6 +429,7 @@ fn handle_command(line: &str, fan: &mut Fan, rpm: u32, mqtt: Option<&Mqtt>) -> S
             _ => return format!("error: `{value}` is not a frequency from 100 to 78000 Hz"),
         },
         ("net", None) => return net_status(mqtt),
+        ("reboot", None) => unsafe { esp_idf_svc::sys::esp_restart() },
         _ => return format!("error: unknown command `{line}`, type `help`"),
     };
 
@@ -403,7 +444,7 @@ fn handle_command(line: &str, fan: &mut Fan, rpm: u32, mqtt: Option<&Mqtt>) -> S
 
 /// The rpm, or `- (tach disabled)` when FAN_TACH=false.
 fn rpm_text(rpm: u32) -> String {
-    if net::tach_enabled() {
+    if config::get().tach {
         rpm.to_string()
     } else {
         "- (tach disabled)".to_string()
@@ -423,18 +464,76 @@ fn status(fan: &Fan, rpm: u32) -> String {
     }
 }
 
+/// `config`, `config set <key> <value>`. The value is the rest of the line
+/// and may contain spaces. An empty value clears the key.
+fn config_command(line: &str, cfg_nvs: Option<&EspNvs<NvsDefault>>) -> String {
+    let Some(nvs) = cfg_nvs else {
+        return "error: NVS is not available".to_string();
+    };
+    let rest = line["config".len()..].trim_start();
+    if rest.is_empty() {
+        return config::show(nvs);
+    }
+    let Some(args) = rest.strip_prefix("set ") else {
+        return "usage: config | config set <key> [<value>]".to_string();
+    };
+    let args = args.trim_start();
+    let (key, value) = args.split_once(' ').unwrap_or((args, ""));
+    match config::set(nvs, key, value) {
+        Ok(()) if value.is_empty() => format!("ok {key} cleared, `reboot` applies it"),
+        Ok(()) => format!("ok {key} stored, `reboot` applies it"),
+        Err(err) => err,
+    }
+}
+
+/// `ota`, `ota check`, `ota install`.
+fn ota_command(argument: Option<&str>, mqtt: Option<&Mqtt>) -> String {
+    let Some(mqtt) = mqtt else {
+        return "error: updates need the network, configure wifi_ssid first".to_string();
+    };
+    match argument {
+        None => {
+            let state = mqtt.update.lock().unwrap().clone();
+            let latest = state.latest.as_ref().map_or("unknown".to_string(), |r| r.version.clone());
+            let mut out = format!(
+                "running {} in {}, latest {latest}, repo {}",
+                ota::VERSION,
+                ota::running_slot(),
+                ota::REPO
+            );
+            if state.in_progress {
+                out.push_str(&format!(", installing {}%", state.percentage.unwrap_or(0)));
+            }
+            if let Some(err) = state.error {
+                out.push_str(&format!(", last error: {err}"));
+            }
+            out
+        }
+        Some("check") => {
+            mqtt.send(NetCommand::CheckUpdate);
+            "ok checking, see `ota` in a few seconds".to_string()
+        }
+        Some("install") => {
+            mqtt.send(NetCommand::InstallUpdate);
+            "ok installing the latest release if it is newer, the device reboots afterwards"
+                .to_string()
+        }
+        Some(other) => format!("error: unknown `ota {other}`, use `ota`, `ota check` or `ota install`"),
+    }
+}
+
 fn net_status(mqtt: Option<&Mqtt>) -> String {
     let Some(mqtt) = mqtt else {
-        return "network disabled, no FAN_WIFI_SSID in secrets.env".to_string();
+        return "network disabled, no wifi_ssid configured (see `config`)".to_string();
     };
     let status = mqtt.status.lock().unwrap().clone();
     let ip = status.ip.map(|ip| ip.to_string()).unwrap_or_else(|| "-".to_string());
     format!(
         "wifi {} ({}) ip {ip} mqtt {} ({}) id {}",
         if status.wifi { "up" } else { "down" },
-        net::WIFI_SSID,
+        config::get().wifi_ssid,
         if status.mqtt { "up" } else { "down" },
-        net::MQTT_URL,
+        config::get().mqtt_url,
         mqtt.topics.id,
     )
 }
@@ -457,6 +556,15 @@ commands:
   status         show level, duty and rpm (also: speed)
   rpm            show the measured fan speed
   net            show Wi-Fi and MQTT state
+  config         show the settings (passwords masked)
+  config set <key> [<value>]
+                 store a setting, an empty value clears it
+                 keys: wifi_ssid wifi_pass mqtt_url mqtt_user mqtt_pass
+                 device_id tach (false without tach wire)
+  reboot         restart, applies the settings
+  ota            show firmware version and update state
+  ota check      ask GitHub for the latest release
+  ota install    install the latest release if it is newer
   help           show this text";
 
 struct Console<'d> {

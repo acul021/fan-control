@@ -1,15 +1,15 @@
-//! Wi-Fi and MQTT with Home Assistant discovery.
+//! Wi-Fi and MQTT with Home Assistant discovery, plus firmware updates.
 //!
-//! A background thread connects to Wi-Fi, keeps reconnecting it, and creates
-//! the MQTT client. Another thread reads MQTT events and forwards them to the
-//! main loop as `NetEvent`s. The main loop owns the fan and does all
-//! publishing through `Mqtt`.
+//! A background thread connects to Wi-Fi, keeps reconnecting it, creates the
+//! MQTT client and runs update checks and installs. Another thread reads MQTT
+//! events and forwards them to the main loop as `NetEvent`s. The main loop
+//! owns the fan and publishes its state through `Mqtt`.
 
 use std::net::Ipv4Addr;
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::modem::Modem;
@@ -21,21 +21,12 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
-pub const WIFI_SSID: &str = env!("FAN_WIFI_SSID");
-const WIFI_PASS: &str = env!("FAN_WIFI_PASS");
-pub const MQTT_URL: &str = env!("FAN_MQTT_URL");
-const MQTT_USER: &str = env!("FAN_MQTT_USER");
-const MQTT_PASS: &str = env!("FAN_MQTT_PASS");
-const DEVICE_ID: &str = env!("FAN_DEVICE_ID");
-const TACH: &str = env!("FAN_TACH");
-
-/// `false` when `FAN_TACH` is `false`, `0`, `no` or `off`, i.e. the tach wire
-/// is not connected. The rpm sensor is then removed from Home Assistant.
-pub fn tach_enabled() -> bool {
-    !matches!(TACH.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")
-}
+use crate::config;
+use crate::ota::{self, Release};
 
 const HA_STATUS_TOPIC: &str = "homeassistant/status";
+/// How often the device asks GitHub for a new release.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub enum NetEvent {
     MqttConnected,
@@ -43,11 +34,25 @@ pub enum NetEvent {
     Message { topic: String, payload: String },
 }
 
+/// Requests from the main loop to the network thread.
+pub enum NetCommand {
+    CheckUpdate,
+    InstallUpdate,
+}
+
 #[derive(Default, Clone)]
 pub struct NetStatus {
     pub wifi: bool,
     pub ip: Option<Ipv4Addr>,
     pub mqtt: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct UpdateState {
+    pub latest: Option<Release>,
+    pub in_progress: bool,
+    pub percentage: Option<u8>,
+    pub error: Option<String>,
 }
 
 pub struct Topics {
@@ -58,11 +63,16 @@ pub struct Topics {
     pub percentage: String,
     pub percentage_command: String,
     pub rpm: String,
+    pub update: String,
+    pub update_command: String,
 }
 
 impl Topics {
     fn new() -> Self {
-        let id = if DEVICE_ID.is_empty() { default_device_id() } else { DEVICE_ID.to_string() };
+        let id = match config::get().device_id.as_str() {
+            "" => default_device_id(),
+            id => id.to_string(),
+        };
         let base = format!("fancontrol/{id}");
         Self {
             availability: format!("{base}/availability"),
@@ -71,6 +81,8 @@ impl Topics {
             percentage: format!("{base}/percentage"),
             percentage_command: format!("{base}/percentage/set"),
             rpm: format!("{base}/rpm"),
+            update: format!("{base}/update"),
+            update_command: format!("{base}/update/install"),
             id,
         }
     }
@@ -86,11 +98,15 @@ fn default_device_id() -> String {
     format!("fan_{hex}")
 }
 
-/// Publishing side of MQTT, used by the main loop.
+/// Publishing side of MQTT. The main loop and the network thread each hold
+/// a clone.
+#[derive(Clone)]
 pub struct Mqtt {
     client: Arc<Mutex<Option<EspMqttClient<'static>>>>,
-    pub topics: Topics,
+    pub topics: Arc<Topics>,
     pub status: Arc<Mutex<NetStatus>>,
+    pub update: Arc<Mutex<UpdateState>>,
+    commands: Sender<NetCommand>,
 }
 
 impl Mqtt {
@@ -111,9 +127,31 @@ impl Mqtt {
 
     /// Publishes the rpm unless the tach is disabled.
     pub fn publish_rpm(&self, rpm: u32) {
-        if tach_enabled() {
+        if config::get().tach {
             self.publish(&self.topics.rpm, &rpm.to_string(), false);
         }
+    }
+
+    /// Publishes installed and latest version for the HA update entity.
+    pub fn publish_update(&self) {
+        let state = self.update.lock().unwrap().clone();
+        let latest = state.latest.as_ref().map_or(ota::VERSION, |r| r.version.as_str());
+        let release_url = state.latest.as_ref().map_or_else(
+            || format!("https://github.com/{}/releases", ota::REPO),
+            |r| r.page.clone(),
+        );
+        let percentage = state.percentage.map_or("null".to_string(), |p| p.to_string());
+        let payload = format!(
+            r#"{{"installed_version":"{}","latest_version":"{latest}","title":"fan-control","release_url":"{release_url}","in_progress":{},"update_percentage":{percentage}}}"#,
+            ota::VERSION,
+            state.in_progress,
+        );
+        self.publish(&self.topics.update, &payload, true);
+    }
+
+    /// Asks the network thread to check for or install an update.
+    pub fn send(&self, command: NetCommand) {
+        let _ = self.commands.send(command);
     }
 
     fn subscribe(&self, topic: &str) {
@@ -129,6 +167,7 @@ impl Mqtt {
     pub fn on_connected(&self) {
         self.subscribe(&self.topics.command);
         self.subscribe(&self.topics.percentage_command);
+        self.subscribe(&self.topics.update_command);
         self.subscribe(HA_STATUS_TOPIC);
         self.announce();
     }
@@ -141,14 +180,14 @@ impl Mqtt {
         // Like Zigbee2MQTT: a configured id is the device name and sets the
         // entity ids (fan.<id>, sensor.<id>_rpm). The MAC fallback gets a
         // readable name instead.
-        let name = if DEVICE_ID.is_empty() {
+        let name = if config::get().device_id.is_empty() {
             format!("Fan Control {}", &id[id.len().saturating_sub(4)..])
         } else {
             id.clone()
         };
         let device = format!(
             r#"{{"identifiers":["{id}"],"name":"{name}","model":"ESP32-S3","manufacturer":"DIY","sw_version":"{}"}}"#,
-            env!("CARGO_PKG_VERSION")
+            ota::VERSION
         );
         let fan = format!(
             r#"{{"name":null,"unique_id":"{id}_fan","default_entity_id":"fan.{id}","availability_topic":"{}","state_topic":"{}","command_topic":"{}","percentage_state_topic":"{}","percentage_command_topic":"{}","speed_range_min":1,"speed_range_max":100,"device":{device}}}"#,
@@ -158,42 +197,49 @@ impl Mqtt {
             r#"{{"name":"Drehzahl","unique_id":"{id}_rpm","default_entity_id":"sensor.{id}_rpm","availability_topic":"{}","state_topic":"{}","unit_of_measurement":"rpm","state_class":"measurement","icon":"mdi:fan","device":{device}}}"#,
             t.availability, t.rpm
         );
+        let update = format!(
+            r#"{{"name":"Firmware","unique_id":"{id}_firmware","default_entity_id":"update.{id}_firmware","device_class":"firmware","entity_category":"config","availability_topic":"{}","state_topic":"{}","command_topic":"{}","payload_install":"install","device":{device}}}"#,
+            t.availability, t.update, t.update_command
+        );
         self.publish(&format!("homeassistant/fan/{id}/config"), &fan, true);
         // An empty retained config removes the sensor from Home Assistant.
-        let rpm = if tach_enabled() { rpm.as_str() } else { "" };
+        let rpm = if config::get().tach { rpm.as_str() } else { "" };
         self.publish(&format!("homeassistant/sensor/{id}_rpm/config"), rpm, true);
+        self.publish(&format!("homeassistant/update/{id}/config"), &update, true);
         self.publish(&t.availability, "online", true);
+        self.publish_update();
     }
 }
 
-/// Starts Wi-Fi and MQTT in the background. Returns `None` when `secrets.env`
-/// has no Wi-Fi SSID.
+/// Starts Wi-Fi and MQTT in the background. Returns `None` when no Wi-Fi
+/// SSID is configured.
 pub fn start(
     modem: Modem<'static>,
     sysloop: EspSystemEventLoop,
     nvs: EspDefaultNvsPartition,
     events: Sender<NetEvent>,
 ) -> Option<Mqtt> {
-    if WIFI_SSID.is_empty() {
-        log::warn!("no FAN_WIFI_SSID in secrets.env, running without network");
+    if config::get().wifi_ssid.is_empty() {
+        log::warn!("no wifi_ssid configured, running without network. Use `config set`.");
         return None;
     }
 
+    let (commands, command_rx) = mpsc::channel();
     let mqtt = Mqtt {
         client: Arc::new(Mutex::new(None)),
-        topics: Topics::new(),
+        topics: Arc::new(Topics::new()),
         status: Arc::new(Mutex::new(NetStatus::default())),
+        update: Arc::new(Mutex::new(UpdateState::default())),
+        commands,
     };
-    let client = mqtt.client.clone();
-    let status = mqtt.status.clone();
-    let availability = mqtt.topics.availability.clone();
-    let client_id = mqtt.topics.id.clone();
+    let thread_mqtt = mqtt.clone();
 
     thread::Builder::new()
         .name("net".into())
-        .stack_size(8 * 1024)
+        // TLS for the GitHub download needs a larger stack.
+        .stack_size(16 * 1024)
         .spawn(move || {
-            if let Err(err) = run(modem, sysloop, nvs, events, client, status, &availability, &client_id) {
+            if let Err(err) = run(modem, sysloop, nvs, events, thread_mqtt, command_rx) {
                 log::error!("network thread stopped: {err}");
             }
         })
@@ -202,82 +248,163 @@ pub fn start(
     Some(mqtt)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run(
     modem: Modem<'static>,
     sysloop: EspSystemEventLoop,
     nvs: EspDefaultNvsPartition,
     events: Sender<NetEvent>,
-    client: Arc<Mutex<Option<EspMqttClient<'static>>>>,
-    status: Arc<Mutex<NetStatus>>,
-    availability: &str,
-    client_id: &str,
+    mqtt: Mqtt,
+    commands: Receiver<NetCommand>,
 ) -> Result<(), EspError> {
+    let cfg = config::get();
     let mut wifi = BlockingWifi::wrap(EspWifi::new(modem, sysloop.clone(), Some(nvs))?, sysloop)?;
     wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: WIFI_SSID.try_into().expect("FAN_WIFI_SSID is longer than 32 bytes"),
-        password: WIFI_PASS.try_into().expect("FAN_WIFI_PASS is longer than 64 bytes"),
-        auth_method: if WIFI_PASS.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
+        ssid: cfg.wifi_ssid.as_str().try_into().unwrap_or_default(),
+        password: cfg.wifi_pass.as_str().try_into().unwrap_or_default(),
+        auth_method: if cfg.wifi_pass.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
         ..Default::default()
     }))?;
     wifi.start()?;
 
     let mut mqtt_started = false;
+    let mut last_wifi_check: Option<Instant> = None;
+    let mut last_update_check: Option<Instant> = None;
     loop {
-        let connected = wifi.is_connected().unwrap_or(false);
-        if !connected {
-            status.lock().unwrap().wifi = false;
-            log::info!("connecting to Wi-Fi {WIFI_SSID}");
-            match wifi.connect().and_then(|_| wifi.wait_netif_up()) {
-                Ok(()) => {
-                    let ip = wifi.wifi().sta_netif().get_ip_info().ok().map(|info| info.ip);
-                    log::info!("Wi-Fi connected, IP {ip:?}");
-                    let mut s = status.lock().unwrap();
-                    s.wifi = true;
-                    s.ip = ip;
+        if last_wifi_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+            last_wifi_check = Some(Instant::now());
+            if !wifi.is_connected().unwrap_or(false) {
+                mqtt.status.lock().unwrap().wifi = false;
+                log::info!("connecting to Wi-Fi {}", cfg.wifi_ssid);
+                match wifi.connect().and_then(|_| wifi.wait_netif_up()) {
+                    Ok(()) => {
+                        let ip = wifi.wifi().sta_netif().get_ip_info().ok().map(|info| info.ip);
+                        log::info!("Wi-Fi connected, IP {ip:?}");
+                        let mut s = mqtt.status.lock().unwrap();
+                        s.wifi = true;
+                        s.ip = ip;
+                    }
+                    Err(err) => {
+                        log::warn!("Wi-Fi connect failed: {err}, retrying");
+                        let _ = wifi.disconnect();
+                        thread::sleep(Duration::from_secs(10));
+                        continue;
+                    }
                 }
-                Err(err) => {
-                    log::warn!("Wi-Fi connect failed: {err}, retrying");
-                    let _ = wifi.disconnect();
-                    thread::sleep(Duration::from_secs(10));
-                    continue;
-                }
+            }
+
+            // The MQTT client reconnects on its own, so create it only once.
+            if !mqtt_started && !cfg.mqtt_url.is_empty() {
+                mqtt_started = start_mqtt(&mqtt, &events);
             }
         }
 
-        // The MQTT client reconnects on its own, so create it only once.
-        if !mqtt_started && !MQTT_URL.is_empty() {
-            let conf = MqttClientConfiguration {
-                client_id: Some(client_id),
-                username: (!MQTT_USER.is_empty()).then_some(MQTT_USER),
-                password: (!MQTT_PASS.is_empty()).then_some(MQTT_PASS),
-                lwt: Some(LwtConfiguration {
-                    topic: availability,
-                    payload: b"offline",
-                    qos: QoS::AtLeastOnce,
-                    retain: true,
-                }),
-                keep_alive_interval: Some(Duration::from_secs(30)),
-                reconnect_timeout: Some(Duration::from_secs(10)),
-                ..Default::default()
-            };
-            match EspMqttClient::new(MQTT_URL, &conf) {
-                Ok((mqtt_client, connection)) => {
-                    *client.lock().unwrap() = Some(mqtt_client);
-                    let events = events.clone();
-                    let status = status.clone();
-                    thread::Builder::new()
-                        .name("mqtt".into())
-                        .stack_size(6 * 1024)
-                        .spawn(move || forward_events(connection, events, status))
-                        .expect("spawning the MQTT thread failed");
-                    mqtt_started = true;
-                }
-                Err(err) => log::warn!("creating the MQTT client failed: {err}"),
+        let wifi_up = mqtt.status.lock().unwrap().wifi;
+        let due = last_update_check.is_none_or(|at| at.elapsed() >= UPDATE_CHECK_INTERVAL);
+        let mut command = commands.try_recv().ok();
+        if command.is_none() && due && mqtt.is_connected() {
+            command = Some(NetCommand::CheckUpdate);
+        }
+        match command {
+            Some(NetCommand::CheckUpdate) if wifi_up => {
+                last_update_check = Some(Instant::now());
+                check_update(&mqtt);
             }
+            Some(NetCommand::InstallUpdate) if wifi_up => install_update(&mqtt),
+            Some(_) => log::warn!("update request ignored, Wi-Fi is down"),
+            None => {}
         }
 
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn start_mqtt(mqtt: &Mqtt, events: &Sender<NetEvent>) -> bool {
+    let cfg = config::get();
+    let conf = MqttClientConfiguration {
+        client_id: Some(&mqtt.topics.id),
+        username: (!cfg.mqtt_user.is_empty()).then_some(cfg.mqtt_user.as_str()),
+        password: (!cfg.mqtt_pass.is_empty()).then_some(cfg.mqtt_pass.as_str()),
+        lwt: Some(LwtConfiguration {
+            topic: &mqtt.topics.availability,
+            payload: b"offline",
+            qos: QoS::AtLeastOnce,
+            retain: true,
+        }),
+        keep_alive_interval: Some(Duration::from_secs(30)),
+        reconnect_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    };
+    match EspMqttClient::new(&cfg.mqtt_url, &conf) {
+        Ok((client, connection)) => {
+            *mqtt.client.lock().unwrap() = Some(client);
+            let events = events.clone();
+            let status = mqtt.status.clone();
+            thread::Builder::new()
+                .name("mqtt".into())
+                .stack_size(6 * 1024)
+                .spawn(move || forward_events(connection, events, status))
+                .expect("spawning the MQTT thread failed");
+            true
+        }
+        Err(err) => {
+            log::warn!("creating the MQTT client failed: {err}");
+            false
+        }
+    }
+}
+
+fn check_update(mqtt: &Mqtt) {
+    match ota::latest_release() {
+        Ok(release) => {
+            log::info!("OTA: latest release {}, running {}", release.version, ota::VERSION);
+            let mut state = mqtt.update.lock().unwrap();
+            state.latest = Some(release);
+            state.error = None;
+        }
+        Err(err) => {
+            log::warn!("OTA: update check failed: {err}");
+            mqtt.update.lock().unwrap().error = Some(err);
+        }
+    }
+    mqtt.publish_update();
+}
+
+fn install_update(mqtt: &Mqtt) {
+    let release = mqtt.update.lock().unwrap().latest.clone();
+    let Some(release) = release.filter(|r| ota::is_newer(&r.version)) else {
+        log::warn!("OTA: no newer release known, run a check first");
+        return;
+    };
+    log::info!("OTA: installing {} from {}", release.version, release.url);
+    {
+        let mut state = mqtt.update.lock().unwrap();
+        state.in_progress = true;
+        state.percentage = Some(0);
+        state.error = None;
+    }
+    mqtt.publish_update();
+
+    let result = ota::install(&release, |percentage| {
+        mqtt.update.lock().unwrap().percentage = Some(percentage);
+        mqtt.publish_update();
+    });
+
+    match result {
+        Ok(()) => {
+            log::info!("OTA: rebooting into {}", release.version);
+            // Give MQTT a moment to send the last progress message.
+            thread::sleep(Duration::from_secs(2));
+            unsafe { esp_idf_svc::sys::esp_restart() };
+        }
+        Err(err) => {
+            log::error!("OTA: install failed: {err}");
+            let mut state = mqtt.update.lock().unwrap();
+            state.in_progress = false;
+            state.percentage = None;
+            state.error = Some(err);
+            drop(state);
+            mqtt.publish_update();
+        }
     }
 }
 

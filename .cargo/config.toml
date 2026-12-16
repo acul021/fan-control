@@ -3,7 +3,9 @@ target = "xtensa-esp32s3-espidf"
 
 [target.xtensa-esp32s3-espidf]
 linker = "ldproxy"
-runner = "espflash flash --monitor"
+# The bootloader from the ESP-IDF build has rollback enabled. Build in release
+# mode once before `cargo run`, so the file exists.
+runner = "espflash flash --monitor --partition-table partitions.csv --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin"
 rustflags = ["--cfg", "espidf_time64"]
 
 [unstable]
