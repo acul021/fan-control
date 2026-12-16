@@ -65,6 +65,7 @@ pub struct Topics {
     pub rpm: String,
     pub update: String,
     pub update_command: String,
+    pub update_check: String,
 }
 
 impl Topics {
@@ -83,6 +84,7 @@ impl Topics {
             rpm: format!("{base}/rpm"),
             update: format!("{base}/update"),
             update_command: format!("{base}/update/install"),
+            update_check: format!("{base}/update/check"),
             id,
         }
     }
@@ -168,6 +170,7 @@ impl Mqtt {
         self.subscribe(&self.topics.command);
         self.subscribe(&self.topics.percentage_command);
         self.subscribe(&self.topics.update_command);
+        self.subscribe(&self.topics.update_check);
         self.subscribe(HA_STATUS_TOPIC);
         self.announce();
     }
@@ -205,7 +208,12 @@ impl Mqtt {
         // An empty retained config removes the sensor from Home Assistant.
         let rpm = if config::get().tach { rpm.as_str() } else { "" };
         self.publish(&format!("homeassistant/sensor/{id}_rpm/config"), rpm, true);
+        let check = format!(
+            r#"{{"name":"Nach Updates suchen","unique_id":"{id}_update_check","default_entity_id":"button.{id}_update_check","entity_category":"config","icon":"mdi:update","availability_topic":"{}","command_topic":"{}","payload_press":"check","device":{device}}}"#,
+            t.availability, t.update_check
+        );
         self.publish(&format!("homeassistant/update/{id}/config"), &update, true);
+        self.publish(&format!("homeassistant/button/{id}_update_check/config"), &check, true);
         self.publish(&t.availability, "online", true);
         self.publish_update();
     }

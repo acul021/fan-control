@@ -135,6 +135,7 @@ The firmware announces itself through MQTT discovery under the `homeassistant` p
 - `fan.fan_luca`: on/off and a speed slider (open the entity, or add the "Fan speed" feature to a tile card).
 - `sensor.fan_luca_rpm`: measured speed, updated every 10 s. Missing with `tach` set to `false`.
 - `update.fan_luca_firmware`: installed and latest firmware version, with an Install button.
+- `button.fan_luca_update_check`: asks GitHub for a new release right away.
 
 Topics, with `<id>` from `device_id`:
 
@@ -148,6 +149,7 @@ Topics, with `<id>` from `device_id`:
 | `fancontrol/<id>/rpm` | rpm |
 | `fancontrol/<id>/update` | JSON with installed and latest version and progress |
 | `fancontrol/<id>/update/install` | command `install` |
+| `fancontrol/<id>/update/check` | command `check` |
 
 ## Console
 

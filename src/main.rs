@@ -349,6 +349,9 @@ fn handle_net_event(event: NetEvent, fan: &mut Fan, rpm: u32, mqtt: &Mqtt) {
                     mqtt.send(NetCommand::InstallUpdate);
                 }
                 return;
+            } else if topic == topics.update_check {
+                mqtt.send(NetCommand::CheckUpdate);
+                return;
             } else if topic == "homeassistant/status" && payload == "online" {
                 // Home Assistant restarted and forgot the discovery config.
                 mqtt.announce();
