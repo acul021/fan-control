@@ -152,6 +152,8 @@ fn main() -> Result<(), EspError> {
             }
         }
 
+        fan.tick()?;
+
         while let Ok(event) = events.try_recv() {
             if let Some(mqtt) = &mqtt {
                 handle_net_event(event, &mut fan, tacho.rpm(), mqtt);
@@ -166,6 +168,10 @@ fn main() -> Result<(), EspError> {
             if let Some(active) = &mut step {
                 let t = active.started.elapsed();
                 let rpm = tacho.fast_rpm();
+                while active.schedule.first().is_some_and(|(at, _)| t.as_millis() as u32 >= *at) {
+                    let (_, duty) = active.schedule.remove(0);
+                    fan.set_raw_duty(duty as f32)?;
+                }
                 if let Some((_, switch_rpm)) = active.boost {
                     if rpm >= switch_rpm {
                         active.boost = None;
@@ -234,13 +240,16 @@ struct Step {
     target: u8,
     /// Boost duty and the rpm at which to switch to the target.
     boost: Option<(u8, u32)>,
+    /// Timed switches: (ms after start, duty), sorted by time.
+    schedule: Vec<(u32, u8)>,
     started: Instant,
 }
 
 /// Returns `None` if the line is not a `step` command.
 fn parse_step(line: &str) -> Option<Result<Step, String>> {
     let mut parts = line.split_whitespace();
-    if parts.next()? != "step" {
+    let command = parts.next()?;
+    if command != "step" && command != "seq" {
         return None;
     }
     let args: Vec<&str> = parts.collect();
@@ -248,6 +257,25 @@ fn parse_step(line: &str) -> Option<Result<Step, String>> {
         Ok(v) if v <= 100 => Ok(v),
         _ => Err(format!("error: `{value}` is not a number from 0 to 100")),
     };
+    if command == "seq" {
+        // seq <duty> [<at ms> <duty>]...
+        let parsed = (|| {
+            if args.len() % 2 == 0 {
+                return Err("usage: seq <duty> [<at ms> <duty>]...".to_string());
+            }
+            let first = percent(args[0])?;
+            let mut schedule = Vec::new();
+            for pair in args[1..].chunks(2) {
+                let at = pair[0]
+                    .parse::<u32>()
+                    .map_err(|_| format!("error: `{}` is not a time in ms", pair[0]))?;
+                schedule.push((at, percent(pair[1])?));
+            }
+            schedule.sort_by_key(|(at, _)| *at);
+            Ok(Step { target: first, boost: None, schedule, started: Instant::now() })
+        })();
+        return Some(parsed);
+    }
     let parsed = match args.as_slice() {
         [target] => percent(target).map(|target| (target, None)),
         [target, boost, switch_rpm] => (|| {
@@ -258,7 +286,12 @@ fn parse_step(line: &str) -> Option<Result<Step, String>> {
         })(),
         _ => Err("usage: step <target duty> [<boost duty> <switch rpm>]".to_string()),
     };
-    Some(parsed.map(|(target, boost)| Step { target, boost, started: Instant::now() }))
+    Some(parsed.map(|(target, boost)| Step {
+        target,
+        boost,
+        schedule: Vec::new(),
+        started: Instant::now(),
+    }))
 }
 
 fn handle_net_event(event: NetEvent, fan: &mut Fan, rpm: u32, mqtt: &Mqtt) {
@@ -382,7 +415,11 @@ fn status(fan: &Fan, rpm: u32) -> String {
     let rpm = rpm_text(rpm);
     match fan.raw_duty() {
         Some(_) => format!("level raw duty {duty:.2}% pwm {} rpm {rpm}", fan.counts()),
-        None => format!("level {}% duty {duty:.1}% rpm {rpm}", fan.level()),
+        None => format!(
+            "level {}% duty {duty:.1}%{} rpm {rpm}",
+            fan.level(),
+            if fan.is_starting() { " (start phase)" } else { "" }
+        ),
     }
 }
 
@@ -405,13 +442,16 @@ fn net_status(mqtt: Option<&Mqtt>) -> String {
 const HELP: &str = "\
 commands:
   speed <0-100>  set the level like Home Assistant does (short: s)
-                 0 = off, 1-100 = PWM 6-30 %
+                 0 = off, 1-100 = PWM 3-30 %, with a start phase
+                 at 6 % when the fan stands still
   on / off       restore the last level / turn off
   max            same as `speed 100`
   duty <0-100>   set the raw PWM duty, bypassing the curve (not stored)
   step <duty> [<boost duty> <switch rpm>]
                  set a raw duty (optionally boost first until the rpm is
                  reached) and print `t_ms duty rpm` every 100 ms for 20 s
+  seq <duty> [<at ms> <duty>]...
+                 like step, but switch the duty at fixed times after start
   pwm <counts>   set the raw PWM register value (10 bit), not stored
   freq <hz>      change the PWM frequency until reboot (default 25000)
   status         show level, duty and rpm (also: speed)

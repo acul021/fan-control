@@ -23,18 +23,30 @@ Home Assistant and the console set a level from 0 to 100 %. The firmware maps it
 | Level | PWM | Measured rpm |
 |-------|-----|--------------|
 | 0 %   | 0 % | 0 (fan stops) |
-| 1 %   | 6 % | about 490    |
+| 1 %   | 3 % | about 490    |
 | 100 % | 30 % | about 1130  |
 
-Levels in between are linear. `MIN_DUTY_PERCENT` is 6 % because the tested fan only starts from standstill above 5 % duty. `MAX_DUTY_PERCENT` caps the fans at 30 %, which gives about 143 m³/h with five 77 m³/h fans, for a need of 120 m³/h. The firmware stores the level in NVS and restores it after a reboot.
+Levels in between are linear. A running fan holds 3 %, but only starts from standstill above 5 %. `MAX_DUTY_PERCENT` caps the fans at 30 %, which gives about 143 m³/h with five 77 m³/h fans, for a need of 120 m³/h. The firmware stores the level in NVS and restores it after a reboot.
 
-Measurements on the tested fan:
+### Start phase
 
-- From 2 % to 100 % duty, rpm ≈ 330 + 27 × duty%. At 25 kHz the ESP32 sets the duty in 0.1 % steps. The fan resolves roughly 0.5 to 1 %, so one level step (0.24 % duty) does not always change the speed.
+When the fan stands still (after "off" or a reboot), the firmware runs a start phase before it applies the level:
+
+1. 6 % for 5 s. This starts the fan reliably.
+2. 3 % for 3 s. This pulls the speed down after the fan's own start peak of about 1100 rpm.
+3. The level's duty.
+
+Targets at 25 % duty or more skip step 2, because their speed is close to the start peak. A level change during the start phase only changes the target, the phase runs to its end. With a target of 10 % duty, the speed stays within 10 % of its final value from 8.9 s on. A direct start takes 11.5 s and peaks higher, up to 1350 rpm for 20 % duty.
+
+The fan's start routine ignores the duty for the first 5 s, as long as it stays at 3 % or more, and always spins up to about 1100 rpm. Lowering the duty earlier does not reduce the peak and makes settling slower. Below 3 % during that time, the fan brakes to a stop.
+
+### Measurements on the tested fan
+
+- From 2 % to 100 % duty, rpm ≈ 330 + 27 × duty%. At 25 kHz the ESP32 sets the duty in 0.1 % steps. The fan resolves roughly 0.5 to 1 %, so one level step (0.27 % duty) does not always change the speed.
+- A higher PWM frequency does not give finer control. The fan IC measures the duty with its own clock per period, so shorter periods give it fewer counts.
 - The fan regulates its speed internally. Blocking the intake did not change the rpm, and steps undershoot and overshoot before settling.
-- The final speed depends on the direction: 20 % duty gives about 1040 rpm when coming from a standstill and about 880 rpm when coming from above.
-- From standstill the fan needs about 1.5 s before it turns and about 12 s to settle. Boosting to 100 % at the start does not speed this up.
-- Once running, the fan keeps turning down to 2 % duty and only stops at 0 to 1 %.
+- The final speed depends on the direction: 20 % duty gives about 900 to 1040 rpm when coming from a standstill and about 880 rpm when coming from above.
+- Once running, the fan holds 3 % duty, also after a jump down from 30 %. A jump to 2 % stops it, while a slow descent in 1 % steps kept it turning at 2 %.
 
 ## Setup
 
@@ -108,13 +120,16 @@ Open `/dev/ttyACM0` with `espflash monitor`, `picocom` or `screen`. Lines end wi
 
 ```
 speed <0-100>  set the level like Home Assistant does (short: s)
-               0 = off, 1-100 = PWM 6-30 %
+               0 = off, 1-100 = PWM 3-30 %, with a start phase
+               at 6 % when the fan stands still
 on / off       restore the last level / turn off
 max            same as `speed 100`
 duty <0-100>   set the raw PWM duty, bypassing the curve (not stored)
 step <duty> [<boost duty> <switch rpm>]
                set a raw duty (optionally boost first until the rpm is
                reached) and print `t_ms duty rpm` every 100 ms for 20 s
+seq <duty> [<at ms> <duty>]...
+               like step, but switch the duty at fixed times after start
 pwm <counts>   set the raw PWM register value (10 bit), not stored
 freq <hz>      change the PWM frequency until reboot (default 25000)
 status         show level, duty and rpm (also: speed)
@@ -123,7 +138,7 @@ net            show Wi-Fi and MQTT state
 help           show this text
 ```
 
-`duty`, `pwm`, `freq` and `step` are for measurements. A level command (`speed`, `on`, `off`, `max`) or a command from HA returns to the curve.
+`duty`, `pwm`, `freq`, `step` and `seq` are for measurements. A level command (`speed`, `on`, `off`, `max`) or a command from HA returns to the curve.
 
 ## Board notes
 
