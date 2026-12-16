@@ -1,0 +1,15 @@
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+runner = "espflash flash --monitor"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+# v5.5 instead of v5.1-v5.3: their clang needs libxml2.so.2, which Ubuntu 26.04 no longer ships.
+ESP_IDF_VERSION = "v5.5.7"
