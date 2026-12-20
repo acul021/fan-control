@@ -11,9 +11,8 @@ use esp_idf_svc::sys::EspError;
 /// PWM duty for level 1 %. A running fan holds 3 %, but only starts from
 /// standstill above 5 % (measured), hence the start phase below.
 pub const MIN_DUTY_PERCENT: f32 = 3.0;
-/// PWM duty for level 100 %. Caps the fan at about 1130 rpm, enough for
-/// 120 m³/h with 5 fans of 77 m³/h each.
-pub const MAX_DUTY_PERCENT: f32 = 30.0;
+/// PWM duty for level 100 %, so 100 % in Home Assistant is full speed.
+pub const MAX_DUTY_PERCENT: f32 = 100.0;
 /// Duty that reliably starts the fan from standstill.
 const START_DUTY_PERCENT: f32 = 6.0;
 /// The fan's own start routine spins it up to about 1100 rpm within 5 s,

@@ -24,9 +24,9 @@ Home Assistant and the console set a level from 0 to 100 %. The firmware maps it
 |-------|-----|--------------|
 | 0 %   | 0 % | 0 (fan stops) |
 | 1 %   | 3 % | about 490    |
-| 100 % | 30 % | about 1130  |
+| 100 % | 100 % | about 3000 (from the fit below) |
 
-Levels in between are linear. A running fan holds 3 %, but only starts from standstill above 5 %. `MAX_DUTY_PERCENT` caps the fans at 30 %, which gives about 143 m³/h with five 77 m³/h fans, for a need of 120 m³/h. The firmware stores the level in NVS and restores it after a reboot.
+Levels in between are linear, one level step is about 1 % duty. A running fan holds 3 %, but only starts from standstill above 5 %. `MAX_DUTY_PERCENT` sets the duty for 100 %. The firmware stores the level in NVS and restores it after a reboot.
 
 ### Start phase
 
@@ -42,7 +42,7 @@ The fan's start routine ignores the duty for the first 5 s, as long as it stays 
 
 ### Measurements on the tested fan
 
-- From 2 % to 100 % duty, rpm ≈ 330 + 27 × duty%. At 25 kHz the ESP32 sets the duty in 0.1 % steps. The fan resolves roughly 0.5 to 1 %, so one level step (0.27 % duty) does not always change the speed.
+- From 2 % to 100 % duty, rpm ≈ 330 + 27 × duty%. At 25 kHz the ESP32 sets the duty in 0.1 % steps. The fan resolves roughly 0.5 to 1 %, so one level step (0.98 % duty) changes the speed by about 27 rpm.
 - A higher PWM frequency does not give finer control. The fan IC measures the duty with its own clock per period, so shorter periods give it fewer counts.
 - The fan regulates its speed internally. Blocking the intake did not change the rpm, and steps undershoot and overshoot before settling.
 - The final speed depends on the direction: 20 % duty gives about 900 to 1040 rpm when coming from a standstill and about 880 rpm when coming from above.
